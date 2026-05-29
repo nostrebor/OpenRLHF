@@ -1,9 +1,29 @@
 import torch
 import torch.distributed as dist
-from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
-from flash_attn.utils.distributed import all_gather
 
 RING_ATTN_GROUP = None
+
+
+def _load_flash_attn_padding_ops():
+    try:
+        from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "OpenRLHF packing and ring-attention helpers require flash-attn. "
+            "Disable packing/ring attention or install flash-attn."
+        ) from exc
+    return index_first_axis, pad_input, rearrange, unpad_input
+
+
+def _load_flash_attn_all_gather():
+    try:
+        from flash_attn.utils.distributed import all_gather
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "OpenRLHF ring attention requires flash-attn distributed helpers. "
+            "Disable ring attention or install flash-attn."
+        ) from exc
+    return all_gather
 
 
 def patch_transformers_for_ring_flash_attn():
@@ -126,6 +146,7 @@ def unpad_and_slice_tensor(sequences, attention_mask, ring_attn_group):
     Returns:
         tuple: Processed sequences and related tensors for ring attention
     """
+    index_first_axis, _, rearrange, unpad_input = _load_flash_attn_padding_ops()
     rolled_sequences = torch.roll(sequences, shifts=-1, dims=1)
     sequences, indices, cu_seqlens, _, _ = unpad_input(sequences.unsqueeze(-1), attention_mask)
     sequences = sequences.transpose(0, 1)  # (1, total_seqs)
@@ -174,7 +195,9 @@ def gather_and_pad_tensor(tensor, ring_attn_group, ring_attn_pad_len, indices, b
     Returns:
         Padded tensor
     """
+    _, pad_input, _, _ = _load_flash_attn_padding_ops()
     if ring_attn_group is not None:
+        all_gather = _load_flash_attn_all_gather()
         tensor = all_gather(tensor.transpose(0, 1), ring_attn_group).transpose(0, 1)  # (1, total_seqs)
         if ring_attn_pad_len > 0:
             tensor = tensor[:, :-ring_attn_pad_len]
